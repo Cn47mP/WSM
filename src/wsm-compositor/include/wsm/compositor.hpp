@@ -86,8 +86,12 @@ public:
     std::vector<WindowSummary> list_windows() const;
 
     // Groups the window on the taskbar with its app's shortcut (AppUserModelID) and sets its icon.
+    // With `relaunch_command` and `display_name`, the window also carries the relaunch properties:
+    // the taskbar then takes the button's icon from `icon_path` (Windows 11 showed a blank page
+    // for an AppUserModelID no shortcut registers, a built-in app's), and pins it as that command.
     bool set_window_identity(uint64_t window_id, const std::string& app_user_model_id,
-                             const std::string& icon_path);
+                             const std::string& icon_path, const std::string& relaunch_command = {},
+                             const std::string& display_name = {});
 
     // Size of macOS windows on Windows: runtime points x scale = Windows pixels (1.0 to 3.0).
     // Without it a 150 % / 200 % Windows display showed Mac apps at their 100 % size, with text
@@ -101,6 +105,8 @@ public:
     // The window's rectangle on the Windows desktop (pixels) as it is now, wherever the user
     // dragged it; false if there is no such window.
     bool window_screen_rect(uint64_t window_id, int& left, int& top, int& right, int& bottom) const;
+    // Puts an app window into Windows fullscreen or takes it out (as its green button does).
+    void set_fullscreen(uint64_t window_id, bool on);
 
 private:
     struct Impl;

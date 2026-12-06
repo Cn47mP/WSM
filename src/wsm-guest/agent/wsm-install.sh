@@ -194,7 +194,8 @@ function run(argv) {
 JXA
     # AppKit may hang during a fresh macOS login. A missing icon must not block app registration.
     icon_pid=$!
-    ( sleep 30; kill "$icon_pid" 2>/dev/null ) &
+    # Its own output goes nowhere: a sleep left holding stdout kept SSH open for the full 30 s.
+    ( sleep 30; kill "$icon_pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
     icon_watchdog=$!
     wait "$icon_pid" 2>/dev/null || true
     kill "$icon_watchdog" 2>/dev/null || true

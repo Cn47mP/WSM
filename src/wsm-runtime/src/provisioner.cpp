@@ -14,6 +14,7 @@
 #include "wsm/vm_health.hpp"
 #include "wsm/ssh_port.hpp"
 #include "wsm/drive_kind.hpp"
+#include "wsm/vm_guest_detect.hpp"
 
 #include <windows.h>
 
@@ -123,7 +124,10 @@ std::string Provisioner::to_json() const {
 ProvPlan Provisioner::plan() const {
     ProvPlan p;
     const auto whpx = wsm::core::probe_whpx(true);
-    p.whpx_ready = whpx.hypervisor_present && whpx.partition_create_verified;
+    // An arm64 PC's hypervisor runs no x86-64 guest: macOS runs emulated there, without WHPX.
+    p.emulated = wsm::core::runtime_emulated();
+    p.whpx_ready = p.emulated || (whpx.hypervisor_present && whpx.partition_create_verified);
+    p.whpx_problem = p.whpx_ready ? "" : wsm::core::whpx_unavailable_message(whpx);
     std::error_code ec;
     fs::path inst = fs::path(root_) / "runtime" / "reims-ctl" / "installers";
     for (auto& e : fs::directory_iterator(inst, ec)) {
@@ -171,10 +175,42 @@ ProvPlan Provisioner::plan() const {
         p.minutes = p.reuse_installer ? 100 : 130;   // measured: 80 min for the 92 % step alone on USB
         p.fast_drive = faster_drive_with_space(p.drive, p.disk_needed_bytes + 5000000000ull, &p.fast_drive_kind, &p.fast_drive_free);
     }
+    if (p.emulated) p.minutes *= 4;
     return p;
 }
 
 // ---------------------------------------------------------------- process helpers
+
+// What QEMU said when it exited at start, as something the user can act on. Without this every
+// start failure read "didn't start" and people waited or retried forever (no Vulkan driver:
+// the 42 % report; WHPX refusing the virtual CPU: issue #138).
+static std::string start_failure_text(const std::string& out, const std::string& fallback);
+static std::string start_failure(const std::string& out, const std::string& fallback) {
+    return start_failure_text(out, fallback) + wsm::runtime::nested_vm_note();
+}
+static std::string start_failure_text(const std::string& out, const std::string& fallback) {
+    if (out.find("Unable to find a Vulkan driver") != std::string::npos || out.find("rt-refused-vulkan") != std::string::npos ||
+        out.find("vkCreateInstance failed") != std::string::npos) {
+        // WSM's runtime is an x64 program there, which loads x64 Vulkan drivers only: Microsoft's
+        // compatibility pack brings one over Direct3D 12.
+        if (wsm::core::host_is_arm64())
+            return "WSM's macOS graphics need Vulkan, which this ARM PC doesn't offer to x64 programs yet. Install "
+                   "\"OpenCL, OpenGL, and Vulkan Compatibility Pack\" from the Microsoft Store and the latest graphics "
+                   "driver for this PC, restart Windows and try again.";
+        return "This PC's graphics driver has no Vulkan support, which WSM's macOS graphics need. Install the latest "
+               "driver for your graphics card from Intel, AMD or NVIDIA (not \"Microsoft Basic Display Adapter\"), "
+               "restart Windows and try again.";
+    }
+    if (out.find("Failed to create a virtual processor") != std::string::npos ||
+        out.find("Failed to enable nested virtualization") != std::string::npos)
+        return "Windows refused to create the virtual CPU. Turn on virtualization (Intel VT-x / AMD SVM) in the BIOS, "
+               "make sure Windows Hypervisor Platform is on and Windows is up to date, then restart and try again.";
+    if (out.find("not enough memory") != std::string::npos || out.find("Cannot allocate memory") != std::string::npos ||
+        out.find("failed to allocate") != std::string::npos)
+        return "Windows didn't have enough free memory to start macOS. Close other programs or lower the memory in "
+               "Settings > Resources, then try again.";
+    return fallback;
+}
 
 int Provisioner::reims(const std::string& args, std::string* out) const {
     // Before any start: another program on the SSH port would make QEMU's forward fail (setup
@@ -498,11 +534,14 @@ bool Provisioner::step_boot_recovery(bool* setup_detected) {
     if (setup_detected) *setup_detected = false;
     set(ProvState::BootingRecovery, 42, "Starting the macOS installer");
     apply_install_io_profile();
-    if (!vm_running() && reims("start wsm-default") != 0) { fail("The macOS installer didn't start."); return false; }
+    if (!vm_running()) {
+        std::string out;
+        if (reims("start wsm-default", &out) != 0) { fail(start_failure(out, "The macOS installer didn't start.")); return false; }
+    }
     // Recovery's desktop is a mostly-dark full-screen picture; wait until it has drawn and settled.
     // On a retry of an already-installed macOS, sshd can answer while the screen is still on the
     // Apple boot logo (< 2% lit); detect that here so retries never time out at 42%.
-    for (int t = 0; t < 600; t += 5) {
+    for (int t = 0; t < 600 * slow_; t += 5) {
         if (recover_paused_setup_vm()) {
             if (snapshot().state == ProvState::Failed) return false;
             Sleep(5000); continue;
@@ -511,7 +550,7 @@ bool Provisioner::step_boot_recovery(bool* setup_detected) {
         double lit = screen_fraction_nonblack();
         if (lit > 0.02) { Sleep(15000); break; }
         Sleep(5000);
-        if (t >= 595) { fail("The macOS installer didn't finish starting within 10 minutes."); return false; }
+        if (t >= 600 * slow_ - 5) { fail("The macOS installer didn't finish starting within " + std::to_string(10 * slow_) + " minutes."); return false; }
     }
     // If macOS is already installed on the disk, booting without Cmd+R lands on Setup Assistant
     // (e.g. Country) or the already-configured desktop/MiniBuddy (SSH reachable). Detect both
@@ -584,12 +623,12 @@ bool Provisioner::step_install() {
         "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi")) {
         fail("WSM couldn't send the disk preparation command. Save a diagnostic report."); return false;
     }
-    if (verdict(180, "disk preparation", nullptr) != Verdict::Green) { fail("The disk for macOS couldn't be prepared."); return false; }
+    if (verdict(180 * slow_, "disk preparation", nullptr) != Verdict::Green) { fail("The disk for macOS couldn't be prepared."); return false; }
 
     // Resolve the verified target: a mounted, writable volume (never a bare directory on the
     // read-only Recovery root, which is what made the old script fail with //Install.XXXX).
     if (!guest_shell(pick_target)) { fail("WSM couldn't check the prepared disk. Save a diagnostic report."); return false; }
-    if (verdict(60, "disk selection", nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
+    if (verdict(60 * slow_, "disk selection", nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
 
     set(ProvState::CopyingInstaller, 50, "Copying the installer", "This takes a few minutes");
     auto stage_script = read_all(root_ + "\\src\\wsm-guest\\provision\\wsm-stage-installer.sh");
@@ -600,7 +639,7 @@ bool Provisioner::step_install() {
                 "/tmp/wsm-copy.log")) {
         fail("WSM couldn't send the installer copy command. Save a diagnostic report."); return false;
     }
-    if (verdict(7200, "installer copy", [this](int t) {
+    if (verdict(7200 * slow_, "installer copy", [this](int t) {
             std::lock_guard<std::mutex> l(mu_); snap_.percent = 50 + std::min(7.0, t / 60.0);
             snap_.detail = "Preparing the local installer; " + std::to_string(t / 60) + " min elapsed. Your downloaded installer is kept.";
         }) != Verdict::Green) {
@@ -643,7 +682,13 @@ bool Provisioner::step_wait_first_boot() {
     int card_since = -1;            // a Setup Assistant card has been on screen since
     int quiet_since = -1;           // the disk image has not grown since
     uint64_t last_size = disk_bytes();
-    for (int t = 0; t < 4 * 3600;) {
+    int last_trace_slot = -1;
+    int dark_since = -1;            // the screen has stayed dark (< 5 % lit) since
+    // A retry that finds macOS already fully written needs no long wait to tell a black first
+    // boot from a running install: 10 minutes instead of 45.
+    const int dark_limit = (disk_bytes() >= 36000000000ull ? 10 * 60 : 45 * 60) * slow_;
+    uint64_t dark_size = 0;         // disk size when it went dark
+    for (int t = 0; t < 4 * 3600 * slow_;) {
         if (!first_poll) {
             const int interval = t < 180 ? 5 : 10;
             Sleep(interval * 1000);
@@ -679,11 +724,38 @@ bool Provisioner::step_wait_first_boot() {
             size_t lit = 0, total = 0;
             for (size_t i = 0; i + 2 < frame.size(); i += 3 * 97) { ++total; if (frame[i] + frame[i + 1] + frame[i + 2] > 60) ++lit; }
             if (total && lit * 20 < total) saw_dark = true;          // < 5 % lit: boot or install screen
+            // A first boot that never shows a picture: on some AMD PCs the installed macOS ran
+            // (the disk kept changing) with a black screen for hours, so Setup Assistant was never
+            // recognised and setup sat at 74-92 %. Recovery's screen works there. Once macOS is
+            // fully written (>= 36 GB) and the screen has stayed dark for 45 minutes with the disk
+            // barely growing, continue with the account setup from Recovery; SSH proves the result.
+            const bool dark_now = total && lit * 20 < total;
+            if (!dark_now) dark_since = -1;
+            else if (dark_since < 0) { dark_since = t; dark_size = size_now; }
+            if (dark_now && t - dark_since >= dark_limit && size_now >= 36000000000ull &&
+                size_now < dark_size + 100000000ull) {
+                log("first boot shows no picture for " + std::to_string(dark_limit / 60) + " min with macOS written (" + std::to_string(size_now / 1000000000ull) +
+                    " GB); continuing with account setup from Recovery");
+                std::error_code ec;
+                fs::remove(vm_dir_ + "\\wsm-installing", ec);
+                return true;
+            }
+            // Every 5 minutes, what the install is doing: the 92 % reports only ever had "took
+            // longer than 4 hours", with no way to tell a slow install from a guest that stopped.
+            if (t / 300 != last_trace_slot) {
+                last_trace_slot = t / 300;
+                char line[200];
+                snprintf(line, sizeof(line), "install trace: %d min, disk %.1f GB, unchanged %d min, screen %d%% lit, %s",
+                         t / 60, static_cast<double>(size_now) / 1e9, quiet_since >= 0 ? (t - quiet_since) / 60 : 0,
+                         total ? static_cast<int>(lit * 100 / total) : 0,
+                         setup_screen.step != SetupAssistantStep::Unknown ? "setup screen" : (saw_dark ? "restarted" : "no restart yet"));
+                log(line);
+            }
             const bool card = setup_screen.step == SetupAssistantStep::Unknown &&
                               setup_assistant_card_visible(frame.data(), frame_w, frame_h);
             if (!card) card_since = -1;
             else if (card_since < 0) card_since = t;
-            if (card && saw_dark && t >= 8 * 60 && t - card_since >= 90 && quiet_since >= 0 && t - quiet_since >= 120) {
+            if (card && saw_dark && t >= 8 * 60 * slow_ && t - card_since >= 90 * slow_ && quiet_since >= 0 && t - quiet_since >= 120 * slow_) {
                 log("macOS initial setup detected (unrecognised Setup Assistant screen, disk quiet); starting WSM account setup");
                 std::error_code ec;
                 fs::remove(vm_dir_ + "\\wsm-installing", ec);
@@ -745,7 +817,7 @@ bool Provisioner::step_wait_first_boot() {
             q.send_key_qcode("shift");
         }
     }
-    fail("Installing macOS took longer than 4 hours and was stopped.");
+    fail("Installing macOS took longer than " + std::to_string(4 * slow_) + " hours and was stopped." + wsm::runtime::nested_vm_note());
     return false;
 }
 
@@ -932,7 +1004,7 @@ bool Provisioner::boot_into_recovery() {
         uint64_t prev = 0;
         int settled = 0;
         bool opened = false;
-        for (int t = 0; t < 300 && !opened; t += 5) {
+        for (int t = 0; t < 300 * slow_ && !opened; t += 5) {
             Sleep(5000);
             uint64_t sig = 0;
             bool got = signature(sig);
@@ -1186,7 +1258,7 @@ bool Provisioner::wait_for_first_sign_in() {
     };
     for (;;) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
-        if (elapsed >= 20 * 60) break;
+        if (elapsed >= 20 * 60 * slow_) break;
         if (!vm_running()) {
             Sleep(3000);
             if (!vm_running()) {
@@ -1305,7 +1377,7 @@ bool Provisioner::wait_for_first_sign_in() {
             blocked_step = current_step;
             blocked_since = current_step != SetupAssistantStep::Unknown ? now_s : -1;
         }
-        if (new_install && !restart_attempted && blocked_since >= 0 && now_s - blocked_since >= 360 &&
+        if (new_install && !restart_attempted && blocked_since >= 0 && now_s - blocked_since >= 360 * slow_ &&
             !ssh_ok(8000, false)) {
             std::ofstream marker(restart_marker, std::ios::binary);
             marker << "one forced restart: setup screen without SSH\n";
@@ -1324,7 +1396,7 @@ bool Provisioner::wait_for_first_sign_in() {
             const int ssh_stalled = ssh_stalled_since >= 0 ? now_s - ssh_stalled_since : 0;
             const bool welcome_due = welcome_restart_due(new_install, restart_attempted, welcome_elapsed);
             if (first_sign_in_restart_due(new_install, restart_attempted, welcome_elapsed, ssh_stalled) &&
-                (ssh_stalled >= 180 || ssh_ok(10000, false))) {
+                (ssh_stalled >= 180 * slow_ || ssh_ok(10000, false))) {
                 // Offline setup already succeeded (SSH + passwordless sudo work), but macOS is
                 // stuck on the final Welcome animation or stalled before Finder/desktop appears.
                 // One graceful guest restart resolves this on Tahoe. Persist the marker so this
@@ -1422,11 +1494,28 @@ void Provisioner::run() {
     set(ProvState::Preparing, 1, "Checking this PC");
     if (!ssh_tools_available()) { fail(ssh_tools_missing_message()); return; }
     if (!fs::exists(reims_ctl_)) { fail("WSM's runtime components are missing. Reinstall WSM."); return; }
+    slow_ = wsm::core::runtime_emulated() ? 4 : 1;
+    if (slow_ > 1)
+        log(std::string("runtime emulated by QEMU's TCG (") + (wsm::core::host_is_arm64() ? "arm64 PC" : "REIMS_ACCEL=tcg") +
+            "): setup waits " + std::to_string(slow_) + "x longer");
     const auto whpx = wsm::core::probe_whpx(true);
-    if (!whpx.hypervisor_present || !whpx.partition_create_verified) {
+    if (slow_ == 1 && (!whpx.hypervisor_present || !whpx.partition_create_verified)) {
         log("WHPX preflight failed: " + whpx.error_detail);
-        fail("Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If the problem remains, check that hardware virtualization is enabled in BIOS/UEFI and the Windows hypervisor can start.");
+        fail(wsm::core::whpx_unavailable_message(whpx));
         return;
+    }
+    // reims-vgpu draws macOS through Vulkan: without a Vulkan driver QEMU exits at once and setup
+    // could never get past 42 %. Say so before a 20 GB download.
+    if (!vm_running()) {
+        const std::string outer_vm = wsm::runtime::windows_vm_product();
+        if (!outer_vm.empty()) log("Windows runs in a virtual machine: " + outer_vm);
+        const auto gpu = wsm::core::probe_primary_gpu();
+        log("GPU: " + gpu.name + (gpu.vulkan_supported ? ", Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+            std::to_string(gpu.vulkan_api_minor) : ", no Vulkan driver"));
+        if (!gpu.vulkan_supported) {
+            fail(start_failure("Unable to find a Vulkan driver", ""));
+            return;
+        }
     }
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
     if (!vm_running() && GlobalMemoryStatusEx(&memory)) {
@@ -1465,7 +1554,11 @@ void Provisioner::run() {
     if (fs::exists(vm_dir_ + "\\wsm-installing") && !vm_running()) {
         log("retry: continuing the installation already launched on the existing disk");
         apply_install_io_profile();
-        if (reims("start wsm-default") != 0) { fail("The existing macOS installation couldn't be resumed. Save a diagnostic report."); return; }
+        std::string out;
+        if (reims("start wsm-default", &out) != 0) {
+            fail(start_failure(out, "The existing macOS installation couldn't be resumed. Save a diagnostic report."));
+            return;
+        }
     }
     if (vm_running() && ssh_ok(10000, false)) {
         log("retry: existing macOS account is reachable; continuing first sign-in without reinstalling");

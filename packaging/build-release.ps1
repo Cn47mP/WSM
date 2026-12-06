@@ -72,6 +72,14 @@ foreach ($asset in 'share\kvmvapic.bin', 'share\efi-virtio.rom') {
     $p = Join-Path "$stage\runtime\reims-ctl\qemu\current" $asset
     if (-not (Test-Path $p -PathType Leaf)) { throw "missing required QEMU runtime asset in package: $asset" }
 }
+# The QEMU build must carry WSM's WHPX fixes (nested-virtualization fallback, startup IPIs for
+# the extra vCPUs). 0.2.5 was packaged from an older build without them and failed with
+# "WHPX: Failed to create a virtual processor" on some PCs (issue #138).
+$qexe = [System.IO.File]::ReadAllBytes("$stage\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64.exe")
+$qtext = [System.Text.Encoding]::ASCII.GetString($qexe)
+foreach ($marker in 'whpx_forward_startup_ipis', 'continuing without nested virt') {
+    if (-not $qtext.Contains($marker)) { throw "bundled QEMU lacks the WHPX fix '$marker': build from the fixed QEMU (-QemuDir)" }
+}
 if (Test-Path $strip) {
     Get-ChildItem "$stage\runtime\reims-ctl\qemu\current\bin\*.exe" | ForEach-Object { & $strip --strip-debug $_.FullName }
 } else { Write-Warning "llvm-strip not found: QEMU ships with debug info (~170 MB more)" }

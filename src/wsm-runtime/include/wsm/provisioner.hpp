@@ -34,6 +34,8 @@ struct ProvSnapshot {
 struct ProvPlan {
     bool reuse_installer = false;
     bool whpx_ready = false;
+    std::string whpx_problem;                // what to tell the user when !whpx_ready
+    bool emulated = false;                   // arm64 PC (or REIMS_ACCEL=tcg): macOS runs emulated, slower
     std::string installer_path, macos_name = "macOS Tahoe";
     uint64_t download_bytes = 0, disk_needed_bytes = 0, free_bytes = 0;
     std::string drive;
@@ -108,6 +110,9 @@ private:
     std::string vm_ = "wsm-default";
     int ssh_port_ = 2222;
     int setup_crash_restarts_ = 0;
+    // How many times longer setup's waits are: 4 where the runtime is emulated (arm64 PCs, TCG),
+    // which boots and installs macOS several times slower than WHPX; 1 otherwise.
+    int slow_ = 1;
     mutable std::mutex mu_;
     mutable ProvSnapshot snap_;
     std::atomic<bool> running_{false};

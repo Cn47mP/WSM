@@ -37,7 +37,9 @@ struct InputCadence {
             // Extended PC scancodes occupy two entries in QEMU's HID queue.
             static const std::set<std::string> extended = {"ctrl_r", "alt_r", "meta_l", "meta_r",
                 "insert", "delete", "home", "end", "pgup", "pgdn", "left", "right", "up", "down", "kp_divide"};
-            return extended.count(key) ? 20 : 10;
+            // The keyboard is polled every 1 ms (WSM's QEMU, usb-kbd bInterval 4) and QEMU passes
+            // one key change per poll: 2 ms keeps each change in a poll of its own.
+            return extended.count(key) ? 3 : 2;
         }
         // Wheel notches are merged into one HID report per batch (see synchronized_input_batches):
         // a short gap keeps QEMU's report queue from overflowing during a fast scroll.
@@ -45,7 +47,7 @@ struct InputCadence {
             events.find("\"right\"") == std::string::npos && events.find("\"middle\"") == std::string::npos) return 4;
         // Buttons go through the USB tablet, which macOS polls every 1 ms (high-speed endpoint,
         // bInterval 4): 3 ms keeps a press and its release in separate reports. (The keyboard
-        // is polled every 8 ms and QEMU passes one key change per poll, hence 10 ms above.)
+        // is polled every 1 ms too, hence 2 ms above.)
         return events.find("\"down\"") != std::string::npos ? 3 : 0;
     }
     int64_t wait_ms(const std::string& events, int64_t now) const {

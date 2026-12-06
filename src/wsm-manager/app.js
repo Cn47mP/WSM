@@ -290,10 +290,24 @@ async function openApp(app) {
   } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
   // Keep bouncing until its window shows up (or give up after a while).
   const t0 = Date.now();
-  const wait = setInterval(() => {
-    if (state.running.has(app.name) || Date.now() - t0 > 45000) {
-      clearInterval(wait); state.busy.delete(app.id); renderApps();
+  let checked = false;
+  const wait = setInterval(async () => {
+    if (state.running.has(app.name)) { clearInterval(wait); state.busy.delete(app.id); renderApps(); return; }
+    // No window after a while: ask macOS why instead of bouncing in silence (#155).
+    if (!checked && Date.now() - t0 > 20000) {
+      checked = true;
+      try {
+        const c = await api("/api/apps/check", { method: "POST", body: app.id });
+        if (state.running.has(app.name)) return;
+        if (c.ok && c.reason && c.reason !== "running") {
+          clearInterval(wait); state.busy.delete(app.id); renderApps();
+          toast(c.message || `${app.name} didn't open.`, "bad");
+          return;
+        }
+        if (c.ok && c.message) toast(c.message);
+      } catch {}
     }
+    if (Date.now() - t0 > 45000) { clearInterval(wait); state.busy.delete(app.id); renderApps(); }
   }, 400);
 }
 

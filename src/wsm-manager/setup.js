@@ -139,9 +139,14 @@ const VIEWS = {
         }
       }
     };
+    if (e.emulated) {
+      const note = document.createElement("div"); note.className = "warn";
+      note.textContent = "This PC has an ARM processor. Windows can't run Intel macOS directly on it, so WSM emulates the processor: setup takes several hours and apps run several times slower than on an Intel or AMD PC.";
+      pane.appendChild(note);
+    }
     if (whpxUnavailable) {
       const warning = document.createElement("div"); warning.className = "err";
-      warning.textContent = "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
+      warning.textContent = e.whpx_problem || "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
       pane.appendChild(warning);
     }
     if (lowSpace) {

@@ -39,6 +39,7 @@ constexpr UINT WM_WSM_CREATE_OR_UPDATE = WM_APP + 1;
 constexpr UINT WM_WSM_DESTROY          = WM_APP + 2;
 constexpr UINT WM_WSM_QUIT             = WM_APP + 3;
 constexpr UINT WM_WSM_RESCALE          = WM_APP + 4;   // UI scale changed: re-place every window
+constexpr UINT WM_WSM_FULLSCREEN       = WM_APP + 5;   // wParam window id, lParam 1 = on (set_fullscreen)
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -69,6 +70,7 @@ struct WindowEntry {
     int sizing_edge = 0;         // WMSZ_* while the user drags an edge, else 0
     bool anchor_right = false;   // left-edge drag: content stays aligned to the right edge
     bool fullscreen = false;
+    bool applying = false;       // SetWindowPos from the runtime's own geometry (not a Windows resize)
     bool suppress_escape_release = false;
     bool menu = false;
     RECT restored_rect{};
@@ -293,15 +295,29 @@ struct RootlessCompositor::Impl {
         return result;
     }
 
+    // The runtime makes the Mac window fill its screen while the Windows window is fullscreen
+    // and puts it back afterwards (#150): only then is the picture sharp and the right shape.
+    // Told outside the lock: the runtime answers by moving windows, which takes it again.
     void toggle_fullscreen(uint64_t wid) {
+        bool now = false;
+        if (!toggle_fullscreen_locked(wid, now)) return;
+        if (callbacks.on_window_action) {
+            proto::WindowActionEvent ev{};
+            ev.window_id = wid;
+            ev.action = static_cast<uint32_t>(now ? proto::WindowActionKind::Maximize : proto::WindowActionKind::Restore);
+            callbacks.on_window_action(ev);
+        }
+    }
+
+    bool toggle_fullscreen_locked(uint64_t wid, bool& now) {
         std::lock_guard<std::recursive_mutex> lock(mutex);
-        auto it = windows.find(wid); if (it == windows.end() || it->second->menu) return;
+        auto it = windows.find(wid); if (it == windows.end() || it->second->menu) return false;
         auto& entry = *it->second;
         if (!entry.fullscreen) {
             GetWindowRect(entry.hwnd, &entry.restored_rect);
             entry.restored_style = GetWindowLongPtrW(entry.hwnd, GWL_STYLE);
             MONITORINFO monitor{sizeof(monitor)};
-            if (!GetMonitorInfoW(MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+            if (!GetMonitorInfoW(MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
             entry.fullscreen = true;
             SetWindowLongPtrW(entry.hwnd, GWL_STYLE, (entry.restored_style & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER)) | WS_POPUP);
             SetWindowPos(entry.hwnd, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top,
@@ -322,6 +338,8 @@ struct RootlessCompositor::Impl {
                 SWP_NOZORDER | SWP_NOACTIVATE);
             layout(*child);
         }
+        now = entry.fullscreen;
+        return true;
     }
 
     bool ensure_swapchain(WindowEntry& entry, uint32_t w, uint32_t h) {
@@ -395,6 +413,14 @@ struct RootlessCompositor::Impl {
                 return 0;
             } else if (msg == WM_WSM_QUIT) {
                 PostQuitMessage(0);
+                return 0;
+            } else if (msg == WM_WSM_FULLSCREEN) {
+                bool differs = false;
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  auto it = self->windows.find(static_cast<uint64_t>(wParam));
+                  differs = it != self->windows.end() && !it->second->menu && it->second->hwnd &&
+                            it->second->fullscreen != (lParam != 0); }
+                if (differs) self->toggle_fullscreen(static_cast<uint64_t>(wParam));
                 return 0;
             } else if (msg == WM_WSM_RESCALE) {
                 // Geometry only arrives when a window changes in the runtime: apply the new
@@ -628,11 +654,19 @@ struct RootlessCompositor::Impl {
                     self->callbacks.on_window_action(ev);
                 }
                 break;
-            case WM_SIZE:
+            case WM_SIZE: {
+                // Sizes Windows chose itself (Snap, Maximize, the window menu, Win+arrows) go
+                // to the runtime, which resizes the Mac window to match (#154). Not the
+                // runtime's own geometry, an edge drag (its own path) or fullscreen.
+                bool windows_size = false;
                 { std::lock_guard<std::recursive_mutex> lock(self->mutex);
                   auto it = self->windows.find(wid);
-                  if (it != self->windows.end()) self->layout(*it->second); }
-                if (self->callbacks.on_window_action) {
+                  if (it != self->windows.end()) {
+                      self->layout(*it->second);
+                      const auto& e = *it->second;
+                      windows_size = !e.applying && !e.in_move && !e.fullscreen && !e.menu && wParam != SIZE_MINIMIZED;
+                  } }
+                if (windows_size && self->callbacks.on_window_action) {
                     proto::WindowActionEvent ev{};
                     ev.window_id = wid;
                     ev.action = static_cast<uint32_t>(proto::WindowActionKind::Resize);
@@ -642,6 +676,7 @@ struct RootlessCompositor::Impl {
                     self->callbacks.on_window_action(ev);
                 }
                 break;
+            }
             case WM_MOUSEMOVE:
                 if (self->callbacks.on_mouse_move) {
                     proto::InputMouseMoveEvent ev{};
@@ -806,10 +841,13 @@ struct RootlessCompositor::Impl {
             const auto display = display_rect(entry);
             bool same = cur.left == display.left && cur.top == display.top &&
                         cur.right == display.right && cur.bottom == display.bottom;
-            if (!same && !entry.in_move && !entry.fullscreen)
+            if (!same && !entry.in_move && !entry.fullscreen) {
+                entry.applying = true;
                 SetWindowPos(entry.hwnd, nullptr, display.left, display.top,
                              display.right - display.left, display.bottom - display.top,
                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+                entry.applying = false;
+            }
             if (!entry.in_move) entry.anchor_right = false;   // an edge drag has settled
             layout(entry);
             if (!entry.visible) ShowWindow(entry.hwnd, SW_HIDE);
@@ -840,6 +878,11 @@ float RootlessCompositor::ui_scale() const { return impl_->drawn_scale.load(); }
 
 void RootlessCompositor::set_frame_density(float pixels_per_point) {
     if (pixels_per_point > 0.1f && pixels_per_point < 8.0f) impl_->frame_density.store(pixels_per_point);
+}
+
+void RootlessCompositor::set_fullscreen(uint64_t window_id, bool on) {
+    // On the window thread: its SetWindowPos calls come back into WM_SIZE, which takes the lock.
+    if (impl_->control_hwnd) PostMessageW(impl_->control_hwnd, WM_WSM_FULLSCREEN, static_cast<WPARAM>(window_id), on ? 1 : 0);
 }
 
 bool RootlessCompositor::window_screen_rect(uint64_t window_id, int& left, int& top, int& right, int& bottom) const {
@@ -1037,7 +1080,8 @@ RootlessCompositor::PerfMetrics RootlessCompositor::benchmark_present(uint32_t w
 }
 
 bool RootlessCompositor::set_window_identity(uint64_t window_id, const std::string& app_user_model_id,
-                                             const std::string& icon_path) {
+                                             const std::string& icon_path, const std::string& relaunch_command,
+                                             const std::string& display_name) {
     HWND hwnd = nullptr;
     {
         std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
@@ -1051,6 +1095,20 @@ bool RootlessCompositor::set_window_identity(uint64_t window_id, const std::stri
         IPropertyStore* props = nullptr;
         if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&props)))) {
             PROPVARIANT pv;
+            // The relaunch properties go first, all three together, then the ID they belong to.
+            if (!relaunch_command.empty() && !display_name.empty() && !icon_path.empty()) {
+                auto set = [&](const PROPERTYKEY& key, const std::string& value) {
+                    PROPVARIANT v;
+                    std::wstring w = utf8_to_wide(value);
+                    if (SUCCEEDED(InitPropVariantFromString(w.c_str(), &v))) {
+                        props->SetValue(key, v);
+                        PropVariantClear(&v);
+                    }
+                };
+                set(PKEY_AppUserModel_RelaunchCommand, relaunch_command);
+                set(PKEY_AppUserModel_RelaunchDisplayNameResource, display_name);
+                set(PKEY_AppUserModel_RelaunchIconResource, icon_path + ",0");
+            }
             std::wstring id = utf8_to_wide(app_user_model_id);
             if (SUCCEEDED(InitPropVariantFromString(id.c_str(), &pv))) {
                 props->SetValue(PKEY_AppUserModel_ID, pv);

@@ -3,7 +3,14 @@
 set -eu
 target=${1:?target volume}
 package=${2:-/Volumes/Installer/InstallAssistant.pkg}
-[ -d "$target" ] && [ -f "$package" ] || { echo 'Missing target volume or installer package' >&2; exit 1; }
+# startosinstall that refused the no-copy app can leave the installer disk unmounted, so the
+# copy that follows found no package (issue #151, at 42 %): mount it again by its name.
+if [ ! -f "$package" ] && [ "$package" = /Volumes/Installer/InstallAssistant.pkg ]; then
+    dev=$(diskutil list 2>/dev/null | awk '/ Installer +[0-9.]+ [KMGT]B / {print $NF}' | head -n 1)
+    if [ -n "$dev" ]; then diskutil mount "$dev" >/dev/null 2>&1 || true; fi
+fi
+[ -d "$target" ] || { echo "Missing target volume: $target" >&2; exit 1; }
+[ -f "$package" ] || { echo "Missing installer package: $package" >&2; exit 1; }
 size=$(stat -f %z "$package")
 [ "$size" -gt 0 ] || exit 1
 marker="$target/Applications/.wsm-install-assistant-incomplete"

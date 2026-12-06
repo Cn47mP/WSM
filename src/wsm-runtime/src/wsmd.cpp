@@ -23,12 +23,15 @@
 #include "wsm/runtime_idle.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/version.hpp"
+#include "wsm/vm_guest_detect.hpp"
 #include <shobjidl.h>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winioctl.h>
+#include <intrin.h>
+#include <cstring>
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -228,6 +231,24 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
     r << "Host RAM: " << (ms.ullTotalPhys >> 20) << " MiB total, " << (ms.ullAvailPhys >> 20) << " MiB free\n";
     r << "Host commit: " << (ms.ullAvailPageFile >> 20) << " MiB available, " << (ms.ullTotalPageFile >> 20) << " MiB limit\n";
+    {
+        // CPU vendor/model: AMD hosts and older Intel CPUs boot macOS differently (issue #138
+        // had no way to tell which one it was).
+        int regs[4]{}; char vendor[13]{}; char brand[49]{};
+        __cpuid(regs, 0);
+        std::memcpy(vendor, &regs[1], 4); std::memcpy(vendor + 4, &regs[3], 4); std::memcpy(vendor + 8, &regs[2], 4);
+        __cpuid(regs, 0x80000000);
+        if (static_cast<unsigned>(regs[0]) >= 0x80000004u)
+            for (int i = 0; i < 3; ++i) { __cpuid(regs, 0x80000002 + i); std::memcpy(brand + i * 16, regs, 16); }
+        SYSTEM_INFO si{}; GetNativeSystemInfo(&si);
+        r << "Host CPU: " << vendor << " / " << brand << " / " << si.dwNumberOfProcessors << " logical processors\n";
+        const std::string outer_vm = wsm::runtime::windows_vm_product();
+        r << "Windows in a virtual machine: " << (outer_vm.empty() ? "no" : outer_vm) << "\n";
+        std::error_code qec;
+        const fs::path qexe = fs::path(root) / "runtime" / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-x86_64.exe";
+        const auto qsize = fs::file_size(qexe, qec);
+        r << "QEMU: " << (qec ? std::string("(missing)") : std::to_string(qsize) + " bytes") << "\n";
+    }
     fs::path vmdir = fs::path(root) / "runtime" / "reims-ctl" / "vms" / "wsm-default";
     r << "\n== vm.toml ==\n" << tail(vmdir / "vm.toml", 8192);
     r << "\n== runtime log (tail) ==\n" << tail(vmdir / "logs" / "qemu.log", 64 * 1024);
@@ -1114,6 +1135,8 @@ int main() {
             std::ostringstream o;
             o << "{\"reuse_installer\":" << (p.reuse_installer ? "true" : "false")
               << ",\"whpx_ready\":" << (p.whpx_ready ? "true" : "false")
+              << ",\"whpx_problem\":\"" << json_escape_str(p.whpx_problem) << "\""
+              << ",\"emulated\":" << (p.emulated ? "true" : "false")
               << ",\"macos_name\":\"" << json_escape_str(p.macos_name) << "\""
               << ",\"download_bytes\":" << p.download_bytes
               << ",\"disk_needed_bytes\":" << p.disk_needed_bytes
@@ -1185,6 +1208,10 @@ int main() {
             wsm::runtime::AppBundleInfo info;
             std::string png;
             if (!id.empty() && apps.find(id, info)) png = icon_png_cached(wsm_root, info);
+            // Apps that ship with macOS have icons before they are added (#141).
+            bool safe_id = !id.empty() && id.size() < 200;
+            for (char c : id) safe_id &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
+            if (png.empty() && safe_id) png = read_file_text(wsm_root + "\\runtime\\apps\\icons\\system\\" + id + ".png");
             resp = png.empty() ? http_response(404, "Not Found", "", "text/plain")
                                : http_response(200, "OK", png, "image/png");
         } else if (method == "POST" && path == "/api/diagnostics/export") {
@@ -1555,6 +1582,26 @@ int main() {
                                      std::string("{\"ok\":true") + hint + ",\"dispatched\":" + (sent ? "true" : "false") +
                                      ",\"ms\":" + std::to_string(GetTickCount64() - t0) +
                                      ",\"runtime_state\":\"" + std::string(wsm::runtime::rt_state_name(runtime.status().state)) + "\"}");
+            }
+        } else if (method == "POST" && path == "/api/apps/check") {
+            // The app was opened but no window came (#155): why, in words the user can act on.
+            std::string app_id = extract_http_body(req);
+            wsm::runtime::AppBundleInfo info;
+            if (!apps.find(app_id, info)) {
+                resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
+            } else {
+                const std::string r = streamer.check_app(info.bundle_path);
+                const std::string reason = r.substr(0, r.find(' '));
+                const std::string detail = r.find(' ') == std::string::npos ? "" : r.substr(r.find(' ') + 1);
+                std::string msg;
+                if (reason == "running") msg = detail == "menu-bar" ? info.name + " is running in the macOS menu bar (it has no window)." : "";
+                else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in WSM's macOS.";
+                else if (reason == "needs-macos") msg = info.name + " needs a newer macOS (" + detail.substr(0, detail.find(' ')) + ") than WSM's runtime has.";
+                else if (reason == "crashed") msg = info.name + " quit while starting (" + detail + "). It may need hardware or a macOS feature WSM's runtime doesn't have.";
+                else if (reason == "damaged") msg = info.name + " looks damaged (" + detail + "). Try adding it again from a fresh download.";
+                else if (reason == "missing") msg = info.name + " is no longer installed in macOS. Add it again.";
+                else if (reason == "unknown") msg = info.name + " didn't open a window. It may still be starting; try opening it again.";
+                resp = http_response(200, "OK", "{\"ok\":true,\"reason\":\"" + json_escape_str(reason) + "\",\"message\":\"" + json_escape_str(msg) + "\"}");
             }
         } else if (method == "POST" && path == "/api/apps/remove") {
             std::string app_id = extract_http_body(req);

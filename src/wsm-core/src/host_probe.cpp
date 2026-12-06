@@ -140,6 +140,7 @@ WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
     HMODULE hWhp = LoadLibraryW(L"WinHvPlatform.dll");
     if (!hWhp) {
         caps.error_detail = "WinHvPlatform.dll not found. Enable Windows Hypervisor Platform.";
+        caps.failed_step = "dll";
         return caps;
     }
     caps.dll_present = true;
@@ -153,6 +154,7 @@ WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
         oss << "WHvGetCapability(HypervisorPresent) failed or false (hr=0x"
             << std::hex << static_cast<uint32_t>(hr) << ")";
         caps.error_detail = oss.str();
+        caps.failed_step = "hypervisor";
         return caps;
     }
     caps.hypervisor_present = true;
@@ -173,6 +175,12 @@ WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
     }
 
     if (verify_partition_lifecycle) {
+        auto failed = [&](const char* step, HRESULT code) {
+            std::ostringstream oss;
+            oss << step << " failed (hr=0x" << std::hex << static_cast<uint32_t>(code) << ")";
+            caps.error_detail = oss.str();
+            caps.failed_step = "partition";
+        };
         WHV_PARTITION_HANDLE partition = nullptr;
         hr = WHvCreatePartition(&partition);
         if (SUCCEEDED(hr) && partition != nullptr) {
@@ -187,21 +195,48 @@ WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
                         caps.partition_create_verified = true;
                         WHvDeleteVirtualProcessor(partition, 0);
                     } else {
-                        caps.error_detail = "WHvCreateVirtualProcessor failed";
+                        failed("WHvCreateVirtualProcessor", hr);
                     }
                 } else {
-                    caps.error_detail = "WHvSetupPartition failed";
+                    failed("WHvSetupPartition", hr);
                 }
             } else {
-                caps.error_detail = "WHvSetPartitionProperty(ProcessorCount) failed";
+                failed("WHvSetPartitionProperty(ProcessorCount)", hr);
             }
             WHvDeletePartition(partition);
         } else {
-            caps.error_detail = "WHvCreatePartition failed";
+            failed("WHvCreatePartition", hr);
         }
     }
 
     return caps;
+}
+
+bool host_is_arm64() {
+    USHORT process = 0, native = 0;
+    return IsWow64Process2(GetCurrentProcess(), &process, &native) && native == IMAGE_FILE_MACHINE_ARM64;
+}
+
+bool runtime_emulated() {
+    if (host_is_arm64()) return true;
+    char v[16]{};
+    const DWORD n = GetEnvironmentVariableA("REIMS_ACCEL", v, sizeof(v));
+    return n > 0 && n < sizeof(v) && _stricmp(v, "tcg") == 0;
+}
+
+std::string whpx_unavailable_message(const WhpxCapabilities& caps) {
+    if (caps.hypervisor_present && caps.partition_create_verified) return "";
+    if (caps.failed_step == "dll")
+        return "Windows Hypervisor Platform is turned off. Turn on \"Windows Hypervisor Platform\" and \"Virtual Machine Platform\" "
+               "in Windows Features (Turn Windows features on or off), then restart Windows.";
+    if (caps.failed_step == "hypervisor")
+        return "Windows Hypervisor Platform is installed, but the Windows hypervisor isn't running. Turn on CPU virtualization in "
+               "BIOS/UEFI: on AMD PCs it is called \"SVM Mode\" or \"AMD-V\" and is often off by default; on Intel PCs \"Intel "
+               "Virtualization Technology\" or \"VT-x\". If it is already on, open Command Prompt as administrator, run "
+               "\"bcdedit /set hypervisorlaunchtype auto\" and restart Windows.";
+    return "Windows Hypervisor Platform is on, but Windows refused to create a virtual machine (" + caps.error_detail +
+           "). Restart Windows and try again; if it keeps failing, install the latest Windows updates and update "
+           "or close other virtualization software (older VirtualBox or VMware, Android emulators).";
 }
 
 GpuAdapterInfo probe_primary_gpu() {

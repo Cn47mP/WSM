@@ -43,6 +43,8 @@ public:
     bool on_key(const proto::InputKeyEvent& ev);
     void debug_key(const std::string& qcode);   // diagnostics: a key press through the real input path
     bool on_window_action(const proto::WindowActionEvent& ev);
+    // Why an opened app shows no window (#155): "<reason> <detail>" from wsm-app-check.sh, or empty.
+    std::string check_app(const std::string& bundle_path);
     // Empty title-bar area (uniform pixels near the top) drags natively on Windows.
     int hit_caption(uint64_t window_id, int x, int y);
 
@@ -106,6 +108,7 @@ private:
         bool created = false;
         int missing = 0;
         bool menubar_child = false;   // a menu opened from WSM's menu bar: placed under it
+        bool toolbar_popup = false;   // a list or popover hanging from a window's toolbar (shown as a menu)
         int covered_rects = -1;   // diagnostics: rects masked in its last rendered frame          // consecutive window lists without it (activation blips)
     };
 
@@ -128,6 +131,9 @@ private:
     // app window while the pointer is over the strip just above it. It is a window like the
     // others, cut from the runtime's own menu bar, so clicks open the real macOS menus.
     static constexpr uint32_t kMenuBarWid = 0xFFFFFF01u;
+    // The layer a toolbar popup takes (GuestWin::toolbar_popup): macOS's pop-up menu layer, so every
+    // !app_layer() path treats it as one.
+    static constexpr int kPopupLayer = 101;
     std::atomic<uint64_t> focused_host_id_{0};   // the app window Windows has focused
     int menubar_x0_ = 0, menubar_x1_ = 0, menubar_h_ = 0;   // app menus in the runtime, points (mu_)
     std::pair<int, int> menubar_off_{0, 0};       // host = runtime + this, for the bar and its menus (mu_)
@@ -195,6 +201,28 @@ private:
     std::map<std::string, int64_t> pending_launches_;
     std::map<uint32_t, std::pair<int, int>> pid_offset_;  // host = runtime + offset
     uint64_t resize_window_ = 0;                          // edge drag in progress (mu_)
+    int64_t resize_end_ms_ = 0;                           // last edge drag ended (mu_)
+    // Windows sized the window itself (Snap, Maximize, the window menu; #154) or it went into
+    // WSM's fullscreen (#150): the Mac window is dragged to the same size inside macOS, one
+    // placement at a time, so the picture is the app's own and not a stretched or blank one.
+    struct Place {
+        uint32_t wid = 0;
+        int x = 0, y = 0, w = 0, h = 0;      // target in runtime points
+        bool has_host = false;               // Windows window origin to keep (points), else where it is now
+        int host_x = 0, host_y = 0;
+    };
+    std::map<uint32_t, Place> place_req_;   // newest request per window (mu_)
+    bool place_busy_ = false;              // (mu_)
+    void request_place(const Place& p);
+    void drag_place(const Place& p);
+    struct SavedFrame { int x = 0, y = 0, w = 0, h = 0, host_x = 0, host_y = 0; };
+    std::map<uint32_t, SavedFrame> host_fullscreen_;   // windows in WSM fullscreen: frame before (mu_)
+    void set_host_fullscreen(const GuestWin& g, bool on);
+    // macOS' own full screen (green button, Control+Command+F) puts the app in a Space of its own:
+    // the Dock and macOS' menu bar slide in over it and every other window disappears (#156).
+    // It is left again and WSM's fullscreen used instead. Caller holds mu_.
+    std::map<uint32_t, std::pair<int64_t, int>> native_fs_;   // pid -> last attempt, attempts (mu_)
+    void leave_native_fullscreen();
     std::pair<int, int> resize_anchor_{0, 0};
     std::map<uint32_t, int64_t> pid_empty_since_;         // app lost its last window at
     // When the user last asked an app to close a window (Windows close button, the red traffic
@@ -221,6 +249,10 @@ private:
     // Instant start: recently used apps are read into macOS's memory, and the most recent one
     // is started hidden, so opening it only has to show a window that already exists.
     void prewarm_apps();
+    void fetch_system_icons();
+    // iOS Simulator devices without Liquid Glass blurs and background indexing (wsm-sim-tune.sh).
+    void tune_simulators();
+    std::atomic<int64_t> sim_tune_ms_{0};
     void remember_recent(const std::string& bundle_id);
     std::mutex recent_mu_;
     std::string hidden_bundle_;        // started hidden by prewarm_apps; its windows stay

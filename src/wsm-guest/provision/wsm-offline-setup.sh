@@ -189,7 +189,8 @@ defaults write "$H/Library/Preferences/com.apple.dock" autohide-delay -float 864
 defaults write "$H/Library/Preferences/com.apple.dock" autohide-time-modifier -float 0
 defaults write "$H/Library/Preferences/com.apple.dock" no-bouncing -bool true
 defaults write "$H/Library/Preferences/com.apple.dock" launchanim -bool false
-defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -bool true
+# Motion on (fluid in-app and web animations at ~60 fps); transparency stays reduced (GPU work).
+defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -bool false
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool true
 defaults write "$H/Library/Preferences/NSGlobalDomain" NSAutomaticWindowAnimationsEnabled -bool false
 defaults write "$H/Library/Preferences/com.apple.loginwindow" TALLogoutSavesState -bool false

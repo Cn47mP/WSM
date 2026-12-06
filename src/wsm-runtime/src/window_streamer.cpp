@@ -9,6 +9,7 @@
 #include "wsm/input_batches.hpp"
 #include "wsm/window_focus.hpp"
 #include "wsm/ssh_port.hpp"
+#include "wsm/host_probe.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -109,13 +110,20 @@ function bid(pid) {
   if (b) bundles[pid] = b; return b;
 }
 var last = "", n = 0, lastSetup = null;
-var pb = $.NSPasteboard.generalPasteboard, pbCount = pb.changeCount;
+// The pasteboard's changeCount never changes in this process (no run loop takes its
+// notifications: issue #163, Mac copies never reached Windows), so the text itself is compared,
+// by its length and hash, a few times a second.
+var pb = $.NSPasteboard.generalPasteboard, pbKey = null, pbTick = 0;
+function pbText() { var t = pb.stringForType("public.utf8-plain-text"); return (t && !t.isNil()) ? t : null; }
+(function () { var t = pbText(); pbKey = t ? t.length + ":" + t.hash : ""; })();
 while (true) {
-  if (pb.changeCount != pbCount) {                // the app copied something: send it to Windows
-    pbCount = pb.changeCount;
-    var t = pb.stringForType("public.utf8-plain-text");
-    if (t && !t.isNil() && t.length < 1000000)
-      out("C " + ObjC.unwrap(t.dataUsingEncoding($.NSUTF8StringEncoding).base64EncodedStringWithOptions(0)));
+  if (++pbTick % 6 == 0) {
+    var t = pbText(), key = t ? t.length + ":" + t.hash : "";
+    if (key != pbKey) {                           // the app copied something: send it to Windows
+      pbKey = key;
+      if (t && t.length > 0 && t.length < 1000000)
+        out("C " + ObjC.unwrap(t.dataUsingEncoding($.NSUTF8StringEncoding).base64EncodedStringWithOptions(0)));
+    }
   }
   var l = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1 | 16, 0))) || [];
   var r = [], setup = false;
@@ -561,6 +569,66 @@ void WindowStreamer::mount_share() {
         quick("mount | grep -q \" on $HOME/Windows \" && umount ~/Windows; true", nullptr, 30000);
 }
 
+// Icons for the "System Apps" folder (Finder, Calculator, ...), rendered inside macOS once and
+// unpacked to runtime\apps\icons\system\<bundle id>.png. Without them the folder showed
+// letters until each app had been opened once (#141).
+void WindowStreamer::fetch_system_icons() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string dir = root_ + "\\runtime\\apps\\icons\\system";
+    if (fs::exists(dir + "\\complete", ec)) return;
+    if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-system-icons.sh", "Library/Caches/WSM/wsm-system-icons.sh")) return;
+    std::string out;
+    if (guest_exec("zsh ~/Library/Caches/WSM/wsm-system-icons.sh ~/Library/Caches/WSM/system-icons.tar", &out, 11 * 60 * 1000) != 0) return;
+    int done = 0, total = 0;
+    const auto at = out.find("ICONS ");
+    if (at == std::string::npos || std::sscanf(out.c_str() + at + 6, "%d %d", &done, &total) < 1 || done <= 0) return;
+    fs::create_directories(dir, ec);
+    const std::string tar = dir + "\\system-icons.tar";
+    if (!copy_from_guest("Library/Caches/WSM/system-icons.tar", tar)) return;
+    std::wstring cmd = L"C:\\Windows\\System32\\tar.exe -xf \"" + fs::path(tar).wstring() + L"\" -C \"" + fs::path(dir).wstring() + L"\"";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 60000);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    fs::remove(tar, ec);
+    // A few bundles have no identifier; a slow first run that stopped early is retried next start.
+    if (total > 0 && done + 3 >= total) std::ofstream(dir + "\\complete") << done << "\n";
+}
+
+std::string WindowStreamer::check_app(const std::string& bundle_path) {
+    // Opened, but no window came (#155): ask macOS why. "CHECK <reason> <detail>", or empty.
+    if (bundle_path.empty() || bundle_path.find('\'') != std::string::npos) return {};
+    if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-app-check.sh", "Library/Caches/WSM/wsm-app-check.sh")) return {};
+    std::string out;
+    guest_exec("zsh ~/Library/Caches/WSM/wsm-app-check.sh '" + bundle_path + "'", &out, 30000);
+    const auto at = out.find("CHECK ");
+    if (at == std::string::npos) return {};
+    auto end = out.find('\n', at);
+    return out.substr(at + 6, end == std::string::npos ? std::string::npos : end - at - 6);
+}
+
+void WindowStreamer::tune_simulators() {
+    // A Simulator window appeared: make its booted devices lighter (wsm-sim-tune.sh, once per
+    // device). The window shows while a device is still booting (a first boot takes minutes):
+    // tried again every 30 s while the script reports one booting, for up to 15 minutes.
+    const int64_t now = now_ms();
+    if (now - sim_tune_ms_.load() < 20000) return;
+    sim_tune_ms_.store(now);
+    std::thread([this] {
+        if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-sim-tune.sh", "Library/Caches/WSM/wsm-sim-tune.sh")) return;
+        for (int round = 0; round < 30; ++round) {
+            for (int i = 0; i < (round ? 30 : 5) && running_.load(); ++i) Sleep(1000);
+            if (!running_.load()) return;
+            std::string out;
+            guest_exec("zsh ~/Library/Caches/WSM/wsm-sim-tune.sh", &out, 120000);
+            if (out.find("BOOTING") == std::string::npos) return;
+        }
+    }).detach();
+}
+
 void WindowStreamer::prewarm_apps() {
     std::vector<std::string> ids;
     {
@@ -623,7 +691,8 @@ std::string WindowStreamer::debug_json() const {
     bool first = true;
     for (auto& [wid, g] : wins_) {
         o << (first ? "" : ",") << "{\"wid\":" << wid << ",\"pid\":" << g.pid << ",\"layer\":" << g.layer << ",\"z\":" << g.z
-          << ",\"x\":" << g.x << ",\"y\":" << g.y << ",\"w\":" << g.w << ",\"h\":" << g.h << ",\"missing\":" << g.missing << ",\"covered\":" << g.covered_rects << "}";
+          << ",\"x\":" << g.x << ",\"y\":" << g.y << ",\"w\":" << g.w << ",\"h\":" << g.h << ",\"missing\":" << g.missing << ",\"covered\":" << g.covered_rects
+          << ",\"bundle\":\"" << g.bundle << "\",\"identity_sent\":" << (g.created ? "true" : "false") << "}";
         first = false;
     }
     o << "]";
@@ -685,7 +754,10 @@ void WindowStreamer::watch_loop() {
             const long age = desktop_elapsed_seconds(desktop.substr(6));
             // 2 minutes: automatic login happens within seconds of loginwindow starting, but a
             // slow boot (USB drive, load 100+) kept it at the login window for ~50 s once.
-            if (age >= 120 && (last_login_reboot == 0 || now_ms() - last_login_reboot > 600000)) {
+            // An emulated runtime (arm64 PCs, TCG) takes several minutes to get there: restarting
+            // it at 2 minutes started its boot over (measured: still at loginwindow at 120 s).
+            static const long login_limit = wsm::core::runtime_emulated() ? 600 : 120;
+            if (age >= login_limit && (last_login_reboot == 0 || now_ms() - last_login_reboot > 600000)) {
                 last_login_reboot = now_ms();
                 std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
                     << "Runtime at the login window for " << age << " s: restarting it to log in automatically\n";
@@ -751,6 +823,11 @@ void WindowStreamer::watch_loop() {
                                 trim_report_ = out;
                                 prewarm_apps();
                                 mount_share();
+                                // After the first app launch has had the disk to itself.
+                                std::thread([this] {
+                                    for (int i = 0; i < 60 && running_.load(); ++i) Sleep(1000);
+                                    if (running_.load() && watching_.load()) fetch_system_icons();
+                                }).detach();
                                 if (trc == 0) {
                                     // Defer 17 GB leftover cleanup so it never starves the user's
                                     // very first app launch right after setup completes.
@@ -994,14 +1071,40 @@ void WindowStreamer::apply_window_list(const std::string& list) {
                 if (s.y <= menubar_h_ + 12 || sibling_open || now_ms() - menubar_click_ms_.load() < 3000)
                     wins_[wid].menubar_child = true;
             }
+            // A normal-layer window that opens inside another window of its app, hanging from
+            // that window's toolbar, is a list or popover of it (Safari's address bar suggestions,
+            // issue #162): shown as a menu. As a window of its own it took a taskbar button,
+            // focus and a raising click on its top row, which chose a suggestion: typing in the
+            // address bar "stuck" and windows multiplied.
+            if (s.layer == 0 && !wins_[wid].menubar_child) {
+                for (const auto& [ow, o] : wins_) {
+                    if (ow == wid || ow == kMenuBarWid || o.pid != s.pid || o.layer != 0 || o.toolbar_popup) continue;
+                    const bool inside = s.x >= o.x - 2 && s.y >= o.y && s.x + s.w <= o.x + o.w + 2 && s.y + s.h <= o.y + o.h + 2;
+                    if (inside && s.y - o.y <= 140 && 2ll * s.w * s.h < 1ll * o.w * o.h) {
+                        wins_[wid].toolbar_popup = true;
+                        wins_[wid].layer = kPopupLayer;
+                        break;
+                    }
+                }
+            }
             sync_host_window(wins_[wid]);
+            if (s.bundle == "com.apple.iphonesimulator" && app_layer(s.layer)) tune_simulators();
         } else {
             GuestWin& g = it->second;
             bool moved = g.x != s.x || g.y != s.y || g.w != s.w || g.h != s.h;
-            g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = s.layer; g.z = s.z;
+            g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = g.toolbar_popup ? kPopupLayer : s.layer; g.z = s.z;
             if (moved) { g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
+            // An app still launching reports no bundle ID with its first window (macOS has not
+            // registered it yet): its taskbar button had no icon and no group of its own for
+            // good. Once the ID comes, the window takes them.
+            if (g.bundle.empty() && !s.bundle.empty()) {
+                g.bundle = s.bundle;
+                g.created = false;
+                sync_host_window(g);
+            }
         }
     }
+    if (!disconnected) leave_native_fullscreen();
 }
 
 // Caller holds mu_.
@@ -1045,11 +1148,22 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
         std::string bundle = g.bundle, owner = g.owner, icon = root_ + "\\runtime\\apps\\icons\\" + g.bundle + ".ico";
         uint64_t id = d.window_id;
         // The HWND is created asynchronously on the compositor thread.
-        std::thread([this, id, bundle, icon] {
-            for (int i = 0; i < 20; ++i) {
+        // Relaunching or pinning the taskbar button opens the app as its Start menu shortcut does.
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const std::filesystem::path launcher_path = std::filesystem::path(exe).parent_path() / L"wsmlaunch.exe";
+        const std::string launcher = utf8_of(launcher_path.wstring());
+        std::string relaunch;
+        std::error_code exists_ec;
+        if (!bundle.empty() && bundle.find('"') == std::string::npos && std::filesystem::exists(launcher_path, exists_ec))
+            relaunch = "\"" + launcher + "\" \"" + bundle + "\"";
+        std::thread([this, id, bundle, icon, relaunch, owner] {
+            const bool have_icon = std::filesystem::exists(icon);
+            for (int i = 0; i < 100; ++i) {   // up to 5 s: a busy compositor makes it late
                 Sleep(50);
                 if (compositor_.set_window_identity(id, bundle.empty() ? "" : "WSM.App." + bundle,
-                                                    std::filesystem::exists(icon) ? icon : "")) break;
+                                                    have_icon ? icon : "", have_icon ? relaunch : "",
+                                                    owner.empty() ? bundle : owner)) break;
             }
         }).detach();
     }
@@ -1259,9 +1373,13 @@ void WindowStreamer::capture_loop() {
     int64_t last_full = 0;
     while (running_.load()) {
         std::vector<GuestWin> list;
+        uint64_t resizing = 0;
+        std::set<uint32_t> full;   // in Windows fullscreen: square corners
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (auto& [wid, g] : wins_) list.push_back(g);
+            resizing = resize_window_;
+            for (auto& [wid, saved] : host_fullscreen_) full.insert(wid);
         }
         auto alive = [&](uint32_t wid) { for (auto& g : list) if (g.wid == wid) return true; return false; };
         for (auto it = prev.begin(); it != prev.end();) it = alive(it->first) ? std::next(it) : prev.erase(it);
@@ -1285,7 +1403,15 @@ void WindowStreamer::capture_loop() {
         const bool typing = now_ms() - last_input_ms_.load() < 900 || now_ms() - stack_changed_ms_.load() < 900;
         // (Tried: VNC only, with QEMU's refresh forced back to 30 ms after each input. Measured
         // slower than screendumps here: median 106 vs 68 ms key -> pixel in Safari.)
-        const bool vnc = vnc_live_.load() && !typing;
+        // WSM's QEMU now refreshes VNC at 16 ms and backs off to 100 ms at most (ui/vnc.c):
+        // measured 54 frames a second, 18 ms apart, during a Safari animation, where screendumps
+        // gave ~23 (43 ms each, a 6 MB file per frame). VNC is used throughout, screendumps only
+        // without it; WSM_STREAM_SCREENDUMPS=1 brings back the screendumps after input.
+        static const bool dumps_after_input = [] {
+            char v[4]{};
+            return GetEnvironmentVariableA("WSM_STREAM_SCREENDUMPS", v, sizeof(v)) > 0 && v[0] == '1';
+        }();
+        const bool vnc = vnc_live_.load() && !(typing && dumps_after_input);
         int bpp = 4;                                  // VNC: B,G,R,X   screendump: R,G,B
 
         // The frame to crop from: QEMU's VNC framebuffer (only what changed), or a screendump.
@@ -1372,6 +1498,13 @@ void WindowStreamer::capture_loop() {
             // While a window is moving inside the runtime, its reported bounds trail the pixels;
             // presenting then would show the wrong area (flicker). Wait until it settles.
             if (now_ms() - g.changed_ms < 60) continue;
+            // An app moving or resizing its own window (a player fitting a new video, a window
+            // animating open or to a new size) reports its bounds after the pixels have already
+            // moved, frame by frame, so each crop in between held a strip of the macOS desktop
+            // at one edge. Keep the last whole frame until the bounds have stopped changing.
+            // A resize the user drags on Windows stays live: there the pixels follow the edge.
+            const bool user_resizing = resizing == (kIdBase | g.wid);
+            if (!user_resizing && prev.count(g.wid) && now_ms() - g.changed_ms < 250) continue;
             auto geom = std::make_tuple(px, py, pw, ph);
             bool geom_changed = prev_geom[g.wid] != geom;
             // Nothing changed inside this window: no work at all.
@@ -1402,7 +1535,7 @@ void WindowStreamer::capture_loop() {
                 if (auto wi = wins_.find(g.wid); wi != wins_.end()) wi->second.covered_rects = static_cast<int>(cover.size());
             }
             Out o{g.wid, pw, ph, 0, ph - 1, true, {}};
-            o.radius = (app_layer(g.layer) ? 24.0 : 8.0) * std::min(sx, sy);
+            o.radius = full.count(g.wid) ? 0.0 : (app_layer(g.layer) ? 24.0 : 8.0) * std::min(sx, sy);
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             for (int row = 0; row < ph; ++row) {
@@ -1874,6 +2007,7 @@ void WindowStreamer::fit_offscreen_windows() {
 void WindowStreamer::menubar_loop() {
     int64_t hover_until = 0;
     int64_t last_fit = 0;
+    int64_t edge_since = 0, edge_last = 0;   // pointer resting against the top edge (no room above the window)
     while (running_.load()) {
         Sleep(40);
         if (now_ms() - last_fit > 1000) { last_fit = now_ms(); fit_offscreen_windows(); }
@@ -1911,8 +2045,16 @@ void WindowStreamer::menubar_loop() {
         const int bar_y = static_cast<int>(std::lround(strip_top / k));
         const int width = std::min(menubar_x1_ - menubar_x0_, g.w);
         const int bar_right = left + static_cast<int>(std::lround(width * k));
-        const bool over_space = cur.x >= left && cur.x < right &&
-                                (room ? (cur.y >= strip_top && cur.y < top) : (cur.y >= wa.top && cur.y <= wa.top + 1));
+        bool over_space = cur.x >= left && cur.x < right &&
+                          (room ? (cur.y >= strip_top && cur.y < top) : (cur.y >= wa.top && cur.y <= wa.top + 1));
+        // No room above (maximized window): the bar would cover the app's own toolbar, tabs and
+        // address field, which sit at the very top. Show it only when the pointer rests against
+        // the top edge, not every time it passes there on its way to the toolbar (#141).
+        if (!room && over_space && !shown) {
+            if (!edge_since || now_ms() - edge_last > 200) edge_since = now_ms();   // a new visit
+            edge_last = now_ms();
+            over_space = now_ms() - edge_since >= 450;
+        }
         const bool over_bar = shown && cur.x >= left && cur.x < bar_right && cur.y >= strip_top && cur.y < strip_bottom;
         const bool over_zone = over_space || over_bar;
         bool menus_open = false;
@@ -1982,6 +2124,7 @@ void WindowStreamer::on_resize_drag(uint64_t window_id, int phase, int edge, int
         queue_events("E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}");
         std::lock_guard<std::mutex> lk(mu_);
         resize_window_ = 0;
+        resize_end_ms_ = now_ms();
         last_press_ms_ = now_ms();   // fast frames while the app redraws at its new size
     }
 }
@@ -2008,6 +2151,34 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
         }
         return true;
     }
+    if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Maximize) ||
+        ev.action == static_cast<uint32_t>(proto::WindowActionKind::Restore)) {
+        // WSM's fullscreen (green button, F11) started or ended.
+        if (app_layer(g.layer)) set_host_fullscreen(g, ev.action == static_cast<uint32_t>(proto::WindowActionKind::Maximize));
+        return true;
+    }
+    if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Resize)) {
+        // Windows gave the window a new size itself (Snap, Maximize, Move and resize from the
+        // window menu): the Mac window takes that size, staying on the runtime's screen. The
+        // Windows window keeps its place (its WM_MOVE already set the offset).
+        if (!app_layer(g.layer) || ev.arg1 < 40 || ev.arg2 < 40) return true;
+        int sw = 0, sh = 0, top = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (resize_window_ || now_ms() - resize_end_ms_ < 1000 || host_fullscreen_.count(g.wid)) return true;
+            sw = screen_w_; sh = screen_h_;
+            top = menubar_h_ > 0 ? menubar_h_ : 30;
+        }
+        if (std::abs(ev.arg1 - g.w) <= 4 && std::abs(ev.arg2 - g.h) <= 4) return true;
+        Place p;
+        p.wid = g.wid;
+        p.w = std::min(ev.arg1, sw);
+        p.h = std::min(ev.arg2, sh - top);
+        p.x = std::clamp(g.x, 0, std::max(0, sw - p.w));
+        p.y = std::clamp(g.y, top, std::max(top, sh - p.h));
+        request_place(p);
+        return true;
+    }
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Close)) {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2023,6 +2194,239 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
         queue_events("E{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"meta_l\"}}}");
     }
     return true;
+}
+
+void WindowStreamer::set_host_fullscreen(const GuestWin& g, bool on) {
+    const uint64_t id = kIdBase | g.wid;
+    Place p;
+    p.wid = g.wid;
+    p.has_host = true;
+    if (on) {
+        // Fill the runtime's screen below its menu bar, shown 1:1 on the monitor. Menus and
+        // sheets of the app then open where the monitor shows them.
+        int l = 0, t = 0, r = 0, b = 0;
+        const float k = compositor_.ui_scale();
+        if (compositor_.window_screen_rect(id, l, t, r, b)) { p.host_x = std::lround(l / k); p.host_y = std::lround(t / k); }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (host_fullscreen_.count(g.wid)) return;
+        const auto off = pid_offset_.count(g.pid) ? pid_offset_[g.pid] : std::make_pair(0, 0);
+        host_fullscreen_[g.wid] = {g.x, g.y, g.w, g.h, g.x + off.first, g.y + off.second};
+        const int top = menubar_h_ > 0 ? menubar_h_ : 30;
+        p.x = 0; p.y = top; p.w = screen_w_; p.h = screen_h_ - top;
+    } else {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = host_fullscreen_.find(g.wid);
+        if (it == host_fullscreen_.end()) return;
+        const SavedFrame s = it->second;
+        host_fullscreen_.erase(it);
+        p.x = s.x; p.y = s.y; p.w = s.w; p.h = s.h;
+        p.host_x = s.host_x; p.host_y = s.host_y;
+    }
+    request_place(p);
+}
+
+void WindowStreamer::request_place(const Place& p) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        place_req_[p.wid] = p;
+        if (place_busy_) return;
+        place_busy_ = true;
+    }
+    std::thread([this] {
+        for (;;) {
+            // Windows sends a few sizes in a row (Snap animates): act on the last one.
+            Sleep(150);
+            Place next;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (place_req_.empty() || !running_.load()) { place_req_.clear(); place_busy_ = false; return; }
+                next = place_req_.begin()->second;
+                place_req_.erase(place_req_.begin());
+            }
+            drag_place(next);
+        }
+    }).detach();
+}
+
+void WindowStreamer::drag_place(const Place& p) {
+    // No Accessibility permission in the runtime: the window is moved by its title bar and sized
+    // by its bottom-right corner with the pointer, as a person would.
+    for (int i = 0; i < 40; ++i) {
+        std::lock_guard<std::mutex> hk(held_mu_);
+        if (!held_buttons_) break;
+        if (i == 39) return;
+        Sleep(50);
+    }
+    GuestWin g;
+    int sw = 0, sh = 0;
+    std::pair<int, int> off{0, 0};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = wins_.find(p.wid);
+        if (it == wins_.end() || resize_window_) return;
+        g = it->second;
+        sw = screen_w_; sh = screen_h_;
+        if (auto o = pid_offset_.find(g.pid); o != pid_offset_.end()) off = o->second;
+    }
+    const int hx = p.has_host ? p.host_x : g.x + off.first;
+    const int hy = p.has_host ? p.host_y : g.y + off.second;
+    auto current = [&](GuestWin& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = wins_.find(p.wid);
+        if (it == wins_.end()) return false;
+        out = it->second;
+        return true;
+    };
+    auto wait_for = [&](auto done) {
+        for (int i = 0; i < 30; ++i) {
+            Sleep(50);
+            GuestWin c;
+            if (!current(c)) return false;
+            g = c;
+            if (done(c)) return true;
+        }
+        return true;
+    };
+    const std::string down = "E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}";
+    const std::string up = "E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}";
+    constexpr int kSteps = 8;
+    // Only the edges, 1 pt inside (as on_resize_drag). The title bar is no use: in apps with a
+    // unified toolbar its middle is a search field or buttons (Music: the press went into its
+    // search field and the window never moved), and Tahoe's rounded corners lie outside the
+    // resize band (a corner press dragged the whole window).
+    auto edge_drag = [&](int sx, int sy, int ex, int ey) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            resize_window_ = kIdBase | p.wid;   // live frames while it grows (capture_loop)
+        }
+        // The pointer rests on the edge before the press: a press sent right after a jump
+        // landed where the previous drag had ended (the left edge was dragged twice, down to
+        // the app's minimum size), and macOS picks the resize cursor on hover.
+        queue_abs(sx + (sx > ex ? 1 : sx < ex ? -1 : 0), sy + (sy > ey ? 1 : sy < ey ? -1 : 0));
+        Sleep(80);
+        queue_abs(sx, sy);
+        Sleep(60);
+        queue_events(down);
+        Sleep(30);
+        for (int s = 1; s <= kSteps; ++s) {
+            Sleep(16);
+            queue_abs(sx + (ex - sx) * s / kSteps, sy + (ey - sy) * s / kSteps);
+        }
+        Sleep(60);
+        queue_events(up);
+        Sleep(60);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (resize_window_ == (kIdBase | p.wid)) resize_window_ = 0;
+        }
+    };
+    {
+        // The Windows window keeps its origin while the Mac window changes under it.
+        std::lock_guard<std::mutex> lk(mu_);
+        pid_offset_[g.pid] = {hx - p.x, hy - p.y};
+    }
+    const int tr = std::min(p.x + p.w, sw), tb = std::min(p.y + p.h, sh);
+    // A point of the edge no other window covers (a press there would go to that window),
+    // from the middle outwards, away from the rounded corners. x or y fixed (the other -1).
+    auto free_on_edge = [&](int fx, int fy, int from, int to) -> std::optional<int> {
+        std::vector<FocusBounds> stack;
+        int z = g.z;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& [wid, w] : wins_) if (wid != kMenuBarWid) stack.push_back({w.x, w.y, w.w, w.h, w.z});
+            if (auto it = wins_.find(p.wid); it != wins_.end()) z = it->second.z;
+        }
+        const int mid = (from + to) / 2, reach = (to - from) / 2 - 30;
+        for (int d = 0; d <= reach; d += 12)
+            for (int c : {mid - d, mid + d}) {
+                const int x = fx >= 0 ? fx : c, y = fy >= 0 ? fy : c;
+                if (x >= 0 && y >= 0 && x < sw && y < sh && !guest_point_covered(x, y, z, stack)) return c;
+            }
+        return std::nullopt;
+    };
+    // Edges that grow the window first, then those that shrink it: the app's minimum size is
+    // never hit on the way, and the target lies on the screen.
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool grow = pass == 0;
+        if (g.x != p.x && (p.x < g.x) == grow) {
+            if (auto y = free_on_edge(g.x, -1, g.y, g.y + g.h)) {
+                edge_drag(g.x, *y, p.x, *y);
+                wait_for([&](const GuestWin& c) { return std::abs(c.x - p.x) <= 2; });
+            }
+        }
+        if (g.y != p.y && (p.y < g.y) == grow) {
+            if (auto x = free_on_edge(-1, g.y, g.x, g.x + g.w)) {
+                edge_drag(*x, g.y, *x, p.y);
+                wait_for([&](const GuestWin& c) { return std::abs(c.y - p.y) <= 2; });
+            }
+        }
+        if (std::abs(g.x + g.w - tr) > 2 && (tr > g.x + g.w) == grow) {
+            if (auto y = free_on_edge(g.x + g.w - 1, -1, g.y, g.y + g.h)) {
+                edge_drag(g.x + g.w - 1, *y, tr - 1, *y);
+                wait_for([&](const GuestWin& c) { return std::abs(c.x + c.w - tr) <= 2; });
+            }
+        }
+        if (std::abs(g.y + g.h - tb) > 2 && (tb > g.y + g.h) == grow) {
+            if (auto x = free_on_edge(-1, g.y + g.h - 1, g.x, g.x + g.w)) {
+                edge_drag(*x, g.y + g.h - 1, *x, tb - 1);
+                wait_for([&](const GuestWin& c) { return std::abs(c.y + c.h - tb) <= 2; });
+            }
+        }
+    }
+    last_press_ms_ = now_ms();   // fast frames while the app redraws
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = wins_.find(p.wid);
+    if (it == wins_.end()) return;
+    // Wherever macOS let it go (minimum sizes, the screen's edge): the Windows window keeps its
+    // origin and takes the size the app really has.
+    pid_offset_[it->second.pid] = {hx - it->second.x, hy - it->second.y};
+    it->second.last_hash = 0;
+    sync_host_window(it->second);
+}
+
+// Caller holds mu_.
+void WindowStreamer::leave_native_fullscreen() {
+    // Per app: macOS shows a second full-screen window during the transition, and a second
+    // Control+Command+F would put the app straight back.
+    for (auto it = native_fs_.begin(); it != native_fs_.end();)
+        it = now_ms() - it->second.first > 60000 ? native_fs_.erase(it) : std::next(it);
+    for (const auto& [wid, g] : wins_) {
+        if (wid == kMenuBarWid || g.layer != 0 || g.bundle.empty() || g.bundle == "com.apple.finder") continue;
+        if (g.x != 0 || g.y != 0 || g.w < screen_w_ || g.h < screen_h_ || host_fullscreen_.count(wid)) continue;
+        auto& [last, tries] = native_fs_[g.pid];
+        if (tries >= 3 || now_ms() - last < 6000) continue;
+        last = now_ms(); ++tries;
+        const uint64_t id = kIdBase | wid;
+        std::thread([this, id] {
+            // Control+Command+F: the app is frontmost in its full-screen Space.
+            queue_events("E{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"ctrl\"}}}");
+            queue_events("E{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"meta_l\"}}}");
+            queue_events("E{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"f\"}}}");
+            queue_events("E{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"f\"}}}");
+            queue_events("E{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"meta_l\"}}}");
+            queue_events("E{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"ctrl\"}}}");
+            // macOS animates out of the Space (~1 s); then the user still gets a fullscreen app,
+            // WSM's own (the Mac window fills the screen, the Windows window the monitor).
+            for (int i = 0; i < 40; ++i) {
+                Sleep(100);
+                GuestWin g;
+                if (!lookup(id, g)) return;
+                std::lock_guard<std::mutex> lk(mu_);
+                if (g.x != 0 || g.y != 0 || g.w < screen_w_ || g.h < screen_h_) break;
+                if (i == 39) return;
+            }
+            // Drags during the animation are ignored: wait until the frame has been still.
+            GuestWin last;
+            int64_t still_since = now_ms();
+            for (int i = 0; i < 60 && now_ms() - still_since < 900; ++i) {
+                Sleep(100);
+                GuestWin g;
+                if (!lookup(id, g)) return;
+                if (g.x != last.x || g.y != last.y || g.w != last.w || g.h != last.h) { last = g; still_since = now_ms(); }
+            }
+            compositor_.set_fullscreen(id, true);
+        }).detach();
+    }
 }
 
 } // namespace wsm::runtime

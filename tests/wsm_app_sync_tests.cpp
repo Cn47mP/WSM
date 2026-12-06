@@ -90,8 +90,8 @@ int main() {
     const std::string key_a = "{\"key\":{\"type\":\"qcode\",\"data\":\"a\"}}";
     CHECK(cadence.wait_ms(key_a, 100) == 0);
     cadence.delivered(key_a, 100);
-    CHECK(cadence.wait_ms(key_a, 102) == 8);
-    CHECK(cadence.wait_ms(key_a, 110) == 0);
+    CHECK(cadence.wait_ms(key_a, 101) == 1);   // keyboard polled every 1 ms: 2 ms apart
+    CHECK(cadence.wait_ms(key_a, 102) == 0);
     CHECK(cadence.wait_ms(key_a, 300) == 0); // normal typing never sleeps
     CHECK(cadence.wait_ms("{\"type\":\"abs\"}", 102) == 0);
     CHECK(cadence.wait_ms("{\"down\":true}", 102) == 0); // pointer independent of keyboard
